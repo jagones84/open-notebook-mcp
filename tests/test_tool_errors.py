@@ -6,15 +6,52 @@ an error carrying `error_code`, `message`, `hint` and `request_id`.
 
 import asyncio
 import json
+from contextlib import asynccontextmanager, suppress
 
 import pytest
 import respx
 from httpx import Response
+from mcp.client.session import ClientSession
+from mcp.shared.memory import create_client_server_memory_streams
 
 from open_notebook_mcp import server
 
 #: The host the tools are pointed at during tests, so respx can intercept.
 API_BASE = "http://api.test"
+
+
+@asynccontextmanager
+async def _mcp_session():
+    """Yield a client session wired to the server over the MCP memory transport.
+
+    Going through the protocol (not the Python function) is what proves the
+    error fields survive the SDK's conversion to a `CallToolResult`.
+    """
+    lowlevel = server.mcp._lowlevel_server
+    async with create_client_server_memory_streams() as (
+        client_streams,
+        server_streams,
+    ):
+        async with ClientSession(*client_streams) as session:
+            task = asyncio.create_task(
+                lowlevel.run(
+                    server_streams[0],
+                    server_streams[1],
+                    lowlevel.create_initialization_options(),
+                )
+            )
+            try:
+                await session.initialize()
+                yield session
+            finally:
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+
+
+def _error_payload(text: str) -> dict:
+    """Return the structured error object embedded in an MCP error text."""
+    return json.loads(text[text.index("{") :])
 
 
 def _mock_api(monkeypatch):
@@ -456,3 +493,44 @@ def test_list_sources_rejects_a_blank_field_name(monkeypatch):
 
     assert excinfo.value.error_code == "invalid_input"
     assert "fields" in excinfo.value.message
+
+
+def test_mcp_client_receives_the_structured_input_error(monkeypatch):
+    """An invalid argument must reach the client as is_error with all fields."""
+    _mock_api(monkeypatch)
+
+    async def call():
+        async with _mcp_session() as session:
+            return await session.call_tool("get_artifact", {"artifact_id": "  "})
+
+    result = asyncio.run(call())
+
+    assert result.is_error
+    payload = _error_payload(result.content[0].text)
+    assert payload["error_code"] == "invalid_input"
+    assert payload["message"]
+    assert payload["hint"]
+    assert payload["request_id"]
+
+
+def test_mcp_client_receives_the_structured_api_error(monkeypatch):
+    """An upstream 500 must reach the client as is_error with all fields."""
+    with _mock_api(monkeypatch) as mock:
+        mock.get(f"{API_BASE}/api/artifacts/artifact:1").mock(
+            return_value=Response(500, json={"detail": "upstream exploded"})
+        )
+
+        async def call():
+            async with _mcp_session() as session:
+                return await session.call_tool(
+                    "get_artifact", {"artifact_id": "artifact:1"}
+                )
+
+        result = asyncio.run(call())
+
+    assert result.is_error
+    payload = _error_payload(result.content[0].text)
+    assert payload["error_code"] == "api_error"
+    assert "upstream exploded" in payload["message"]
+    assert payload["hint"]
+    assert payload["request_id"]

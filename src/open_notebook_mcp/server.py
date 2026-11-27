@@ -13,6 +13,7 @@ from typing import Any, Literal, Optional
 
 import httpx
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError as SDKToolError
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("open-notebook-mcp")
@@ -88,8 +89,12 @@ def generate_request_id() -> str:
     return str(uuid.uuid4())
 
 
-class ToolError(Exception):
+class ToolError(SDKToolError):
     """Structured tool error with the fields AGENTS.md section 6 requires.
+
+    Subclasses the SDK's ToolError so the MCP server returns it as an
+    anticipated `is_error` result carrying the message below, instead of
+    logging a crash and sending a generic "Error executing tool <name>".
 
     Args:
         error_code: Stable machine-readable code, for example 'invalid_input'.
@@ -105,11 +110,11 @@ class ToolError(Exception):
         hint: str,
         request_id: Optional[str] = None,
     ) -> None:
-        super().__init__(message)
         self.error_code = error_code
         self.message = message
         self.hint = hint
         self.request_id = request_id or generate_request_id()
+        super().__init__(json.dumps(self.to_dict()))
 
     def to_dict(self) -> dict[str, str]:
         """Return the error as the structured payload of AGENTS.md section 6.
@@ -125,10 +130,7 @@ class ToolError(Exception):
         }
 
     def __str__(self) -> str:
-        return (
-            f"{self.error_code}: {self.message} "
-            f"(hint: {self.hint}, request_id: {self.request_id})"
-        )
+        return json.dumps(self.to_dict())
 
 
 class ToolInputError(ToolError, ValueError):
@@ -840,9 +842,16 @@ async def make_request(
                 log.warning(f"Non-JSON response from {endpoint}: {json_err}")
                 return {"message": "Success", "content": r.text}
             
-        except httpx.HTTPError as e:
+        except httpx.TimeoutException as e:
+            raise ToolTimeoutError(
+                "timeout",
+                f"API request timed out after {DEFAULT_TIMEOUT_S:g}s: {e}",
+                "Raise OPEN_NOTEBOOK_TIMEOUT_S, or retry with a smaller request.",
+            ) from e
+
+        except httpx.HTTPStatusError as e:
             error_msg = str(e)
-            if hasattr(e, 'response') and e.response is not None:
+            if e.response is not None:
                 try:
                     error_detail = e.response.json()
                     error_msg = error_detail.get("detail", error_msg)
@@ -855,6 +864,13 @@ async def make_request(
                 f"API request failed: {error_msg}",
                 "Check that OPEN_NOTEBOOK_URL points at a reachable Open Notebook API "
                 "and that the payload matches the endpoint contract.",
+            ) from e
+
+        except httpx.RequestError as e:
+            raise ToolApiError(
+                "network_error",
+                f"Could not reach the Open Notebook API: {e}",
+                "Check that OPEN_NOTEBOOK_URL points to a reachable API instance.",
             ) from e
 
 # -----------------------------
