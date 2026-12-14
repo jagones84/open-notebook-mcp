@@ -143,12 +143,12 @@ def test_create_source_posts_to_the_json_endpoint(monkeypatch):
     assert sent["notebook_id"] == "notebook:1"
     assert sent["type"] == "link"
     assert sent["embed"] is False
-    assert sent["async_processing"] is True
+    assert sent["async_processing"] is False
     assert result["source"]["id"] == "source:1"
 
 
 def test_create_source_sends_text_content_and_async_processing(monkeypatch):
-    """Text sources need content and should use the non-blocking API path."""
+    """Text sources need content, and the async flag is forwarded when asked."""
     import asyncio
 
     from open_notebook_mcp import server
@@ -163,6 +163,7 @@ def test_create_source_sends_text_content_and_async_processing(monkeypatch):
                 type="text",
                 content="Source body",
                 title="Text source",
+                async_processing=True,
             )
         )
 

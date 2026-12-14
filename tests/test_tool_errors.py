@@ -534,3 +534,32 @@ def test_mcp_client_receives_the_structured_api_error(monkeypatch):
     assert "upstream exploded" in payload["message"]
     assert payload["hint"]
     assert payload["request_id"]
+
+
+def test_list_sources_rejects_an_unknown_field_name(monkeypatch):
+    """A typo in `fields` must fail, not return a row of nothing."""
+    with _mock_api(monkeypatch) as mock:
+        mock.get(f"{API_BASE}/api/sources").mock(
+            return_value=Response(200, json=[{"id": "source:1", "title": "Paper"}])
+        )
+
+        with pytest.raises(server.ToolInputError) as excinfo:
+            asyncio.run(server.list_sources(fields=["titel"]))
+
+    assert excinfo.value.error_code == "invalid_input"
+    assert "titel" in excinfo.value.message
+    assert "title" in excinfo.value.hint
+
+
+def test_ask_tools_fail_structurally_without_a_default_model(monkeypatch):
+    """A missing default model is a structured error, not a bare exception."""
+    with _mock_api(monkeypatch) as mock:
+        mock.get(f"{API_BASE}/api/models/defaults").mock(
+            return_value=Response(200, json={"default_chat_model": None})
+        )
+
+        with pytest.raises(server.ToolInputError) as excinfo:
+            asyncio.run(server.ask_question(question="what changed?"))
+
+    assert excinfo.value.error_code == "no_model"
+    assert excinfo.value.hint

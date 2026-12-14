@@ -288,12 +288,24 @@ def _select_fields(
 
     Returns:
         The projected row, or the row untouched when nothing was asked for.
+
+    Raises:
+        ToolInputError: If a requested key does not exist on the row, so a typo
+            fails loudly instead of returning an empty row.
     """
     if not isinstance(record, dict):
         return record
     keys = fields if fields else presets.get(detail)
     if not keys:
         return record
+    if fields:
+        unknown = [key for key in keys if key not in record]
+        if unknown:
+            raise ToolInputError(
+                "invalid_input",
+                f"unknown field(s): {', '.join(unknown)}",
+                f"This row has: {', '.join(sorted(record))}.",
+            )
     return {key: record[key] for key in keys if key in record}
 
 
@@ -1175,7 +1187,7 @@ async def create_source(
     content: str | None = None,
     title: str | None = None,
     embed: bool = True,
-    async_processing: bool = True,
+    async_processing: bool = False,
 ) -> dict[str, Any]:
     """Create a link or text source.
 
@@ -1186,7 +1198,10 @@ async def create_source(
         content: Text for text type sources
         title: Optional title
         embed: Whether to generate embeddings (default: True)
-        async_processing: Whether to process the source asynchronously
+        async_processing: Process in the background and return before the page
+            is fetched or embedded (default: False, matching the API). With the
+            default the call returns once processing has finished, so a bad URL
+            fails here instead of silently later.
 
     Returns:
         Created source details
@@ -1435,8 +1450,11 @@ async def _resolve_models(
         if isinstance(defaults, dict) else None
     )
     if not fallback:
-        raise Exception(
-            "no model supplied and no default_chat_model configured"
+        raise ToolInputError(
+            "no_model",
+            "no model supplied and no default_chat_model configured",
+            "Pass strategy_model, answer_model and final_answer_model, or set a "
+            "default chat model in Open Notebook (Models).",
         )
     return (
         strategy_model or fallback,
@@ -2489,6 +2507,25 @@ async def delete_artifact(artifact_id: str) -> dict[str, Any]:
 # Dual transport entrypoint
 # -----------------------------
 
+def _allowed_host_pattern(value: str) -> str:
+    """Return an allowlist entry the SDK's Host matcher can actually match.
+
+    The SDK accepts a Host header on an exact match, or as a prefix only when
+    the entry ends in ':*'. A port-less entry such as 'mcp.example.com' would
+    therefore reject 'mcp.example.com:8000', so a wildcard port is added.
+
+    Args:
+        value: One entry from MCP_ALLOWED_HOSTS.
+
+    Returns:
+        The entry, with ':*' appended when it carries no port.
+    """
+    _, sep, port = value.rpartition(":")
+    if sep and (port == "*" or port.isdigit()):
+        return value
+    return f"{value}:*"
+
+
 def main() -> None:
     """Main entry point for the MCP server."""
     # Default: stdio (Codex/local)
@@ -2508,7 +2545,9 @@ def main() -> None:
     # DNS-rebinding protection: auto-enabled by mcp 2.x only when the bind
     # address is loopback.  When the server listens on 0.0.0.0 (the default
     # for remote access), the protection is off by default.  MCP_ALLOWED_HOSTS
-    # lets operators opt back in with an explicit allowlist.
+    # lets operators opt back in with an explicit allowlist; a port-less entry
+    # gets ':*' so it matches the port the client actually connects to, and
+    # both http and https origins are allowed so a TLS-terminating proxy works.
     transport_security = None
     extra_hosts = [
         h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()
@@ -2516,11 +2555,12 @@ def main() -> None:
     if extra_hosts:
         from mcp.server.transport_security import TransportSecuritySettings
 
+        patterns = [_allowed_host_pattern(h) for h in extra_hosts]
         transport_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"] + extra_hosts,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"] + patterns,
             allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
-            + [f"http://{h}" for h in extra_hosts],
+            + [f"{scheme}://{p}" for p in patterns for scheme in ("http", "https")],
         )
 
     mcp.run(
